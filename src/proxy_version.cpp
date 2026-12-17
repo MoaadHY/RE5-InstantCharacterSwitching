@@ -170,6 +170,7 @@ namespace
 
     extern "C" void __stdcall EnsureRealVersionLoaded()
     {
+        const DWORD savedLastError = GetLastError();
         if (InterlockedCompareExchange(&g_realInitState, 1, 0) == 0)
         {
             wchar_t sysDir[MAX_PATH]{};
@@ -196,10 +197,29 @@ namespace
                 Sleep(0);
             }
         }
+        SetLastError(savedLastError);
+    }
+
+    std::uint32_t TryReadHostTimeDateStamp() noexcept
+    {
+        __try
+        {
+            return RE5::ImageTimeDateStamp();
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER)
+        {
+            return 0;
+        }
     }
 
     bool IsTargetProcessRE5()
     {
+        // Support both standard re5dx9.exe and renamed copies (e.g. players who rename
+        // re5dx9.exe -> Launcher.exe to bypass Capcom's broken Steam launcher).
+        if (TryReadHostTimeDateStamp() == RE5::kExpectedTimeDateStamp)
+        {
+            return true;
+        }
         wchar_t exePath[MAX_PATH * 4]{};
         const DWORD len = GetModuleFileNameW(nullptr, exePath, static_cast<DWORD>(std::size(exePath)));
         if (len == 0 || len >= std::size(exePath))
@@ -380,6 +400,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID)
 {
     if (reason == DLL_PROCESS_ATTACH)
     {
+        const DWORD savedLastError = GetLastError();
         g_selfModule = hModule;
         DisableThreadLibraryCalls(hModule);
         if (IsTargetProcessRE5())
@@ -390,6 +411,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID)
                 CloseHandle(thread);
             }
         }
+        SetLastError(savedLastError);
     }
     else if (reason == DLL_PROCESS_DETACH)
     {

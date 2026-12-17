@@ -31,6 +31,9 @@ Open `RE5CharSwitch.ini` in Notepad to change keys or options:
 - `EnableLog = 1` — Set to `0` to turn off logging completely.
 - `VerboseLog = 0` — Set to `1` only if you're troubleshooting a bug.
 
+## Troubleshooting
+- **Console / terminal window showing `res = 1, err = 0x0000007e` on Steam launch:** This is a known Windows 10/11 bug in Capcom's `Launcher.exe` (even on vanilla RE5). To bypass it, either set your Steam Launch Options to `"<your RE5 folder>\re5dx9.exe" %COMMAND%`, or back up `Launcher.exe` and rename `re5dx9.exe` to `Launcher.exe` (this mod supports both).
+
 ## Reporting bugs
 If something breaks, press **F6** when it happens (or turn on `VerboseLog = 1` and reproduce it) and share **`RE5CharSwitch.log`** from your game folder along with what chapter you were in.
 
