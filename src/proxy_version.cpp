@@ -28,7 +28,7 @@ namespace
     std::atomic<bool> g_shuttingDown{ false };
     std::atomic<bool> g_faulted{ false };
     void** g_hookedVtable = nullptr;
-    MainUpdateFn g_origMainUpdate = nullptr;
+    std::atomic<MainUpdateFn> g_origMainUpdate{ nullptr };
 
     std::wstring ToLowerCopy(std::wstring s)
     {
@@ -236,13 +236,15 @@ namespace
         return name == L"re5dx9.exe";
     }
 
-    // SEH-safe probe for sMain singleton + readable vtable after runtime unpacking.
+    // SEH-safe probe for fully constructed sBioMain singleton + readable vtable after runtime unpacking.
+    // Waiting for sUnit ensures sBioMain's derived constructor has already installed its final vtable.
     RE5::sMain* TryReadMainSingleton() noexcept
     {
         __try
         {
             auto* main = RE5::sMain::Get();
-            if (!main || !main->vtbl)
+            auto* unit = RE5::sUnit::Get();
+            if (!main || !main->vtbl || !unit)
             {
                 return nullptr;
             }
@@ -257,9 +259,9 @@ namespace
 
     void __fastcall HookedMainUpdate(RE5::sMain* self, void*)
     {
-        if (g_origMainUpdate)
+        if (const auto orig = g_origMainUpdate.load(std::memory_order_acquire))
         {
-            g_origMainUpdate(self);
+            orig(self);
         }
         if (!g_shuttingDown.load(std::memory_order_relaxed) && !g_faulted.load(std::memory_order_relaxed))
         {
@@ -277,12 +279,23 @@ namespace
     {
         void** slot = &main->vtbl[RE5::sMain::kVFuncUpdate];
         DWORD oldProtect = 0;
-        if (!VirtualProtect(slot, sizeof(void*), PAGE_READWRITE, &oldProtect))
+        // Preserve execute rights during the brief protection change in case packed code shares the page.
+        if (!VirtualProtect(slot, sizeof(void*), PAGE_EXECUTE_READWRITE, &oldProtect))
         {
             return false;
         }
-        g_origMainUpdate = reinterpret_cast<MainUpdateFn>(*slot);
-        *slot = reinterpret_cast<void*>(&HookedMainUpdate);
+        // Atomically chain onto whatever is currently in the vtable slot (vanilla or another mod's hook).
+        void* expected = *slot;
+        while (expected != reinterpret_cast<void*>(&HookedMainUpdate))
+        {
+            g_origMainUpdate.store(reinterpret_cast<MainUpdateFn>(expected), std::memory_order_release);
+            void* prev = InterlockedCompareExchangePointer(slot, reinterpret_cast<void*>(&HookedMainUpdate), expected);
+            if (prev == expected)
+            {
+                break;
+            }
+            expected = prev;
+        }
         g_hookedVtable = main->vtbl;
         VirtualProtect(slot, sizeof(void*), oldProtect, &oldProtect);
         FlushInstructionCache(GetCurrentProcess(), slot, sizeof(void*));
@@ -291,23 +304,21 @@ namespace
 
     void RemoveMainLoopHook()
     {
-        if (!g_hookedVtable || !g_origMainUpdate)
+        const auto orig = g_origMainUpdate.load(std::memory_order_acquire);
+        if (!g_hookedVtable || !orig)
         {
             return;
         }
         void** slot = &g_hookedVtable[RE5::sMain::kVFuncUpdate];
         DWORD oldProtect = 0;
-        if (VirtualProtect(slot, sizeof(void*), PAGE_READWRITE, &oldProtect))
+        if (VirtualProtect(slot, sizeof(void*), PAGE_EXECUTE_READWRITE, &oldProtect))
         {
-            if (*slot == reinterpret_cast<void*>(&HookedMainUpdate))
-            {
-                *slot = reinterpret_cast<void*>(g_origMainUpdate);
-            }
+            InterlockedCompareExchangePointer(slot, reinterpret_cast<void*>(orig), reinterpret_cast<void*>(&HookedMainUpdate));
             VirtualProtect(slot, sizeof(void*), oldProtect, &oldProtect);
             FlushInstructionCache(GetCurrentProcess(), slot, sizeof(void*));
         }
         g_hookedVtable = nullptr;
-        g_origMainUpdate = nullptr;
+        g_origMainUpdate.store(nullptr, std::memory_order_release);
     }
 
     DWORD WINAPI BootstrapThread(LPVOID)
@@ -317,7 +328,7 @@ namespace
 
         const std::uint32_t stamp = RE5::ImageTimeDateStamp();
         const bool buildMatches = (stamp == RE5::kExpectedTimeDateStamp);
-        CharSwitch::Log::Info("RE5 Character Switch v1.0.0 loaded. Game build TimeDateStamp=0x{:08X} ({})",
+        CharSwitch::Log::Info("RE5 Character Switch v1.0.2 loaded. Game build TimeDateStamp=0x{:08X} ({})",
                               stamp, buildMatches ? "supported Steam Gold v1.2.0" : "UNSUPPORTED");
         LogEnvironmentSummary(cfg.baseDir);
         if (!buildMatches)
@@ -348,10 +359,18 @@ namespace
 
         if (InstallMainLoopHook(main))
         {
-            const std::uintptr_t base = RE5::ImageBase();
-            const std::uintptr_t origRva = reinterpret_cast<std::uintptr_t>(g_origMainUpdate) - base;
-            CharSwitch::Log::Info("Hooked sMain::Update (slot={}, origRva=0x{:X}). Ready.",
-                                  RE5::sMain::kVFuncUpdate, origRva);
+            const auto origAddr = reinterpret_cast<std::uintptr_t>(g_origMainUpdate.load(std::memory_order_acquire));
+            std::uintptr_t origRva = 0;
+            if (IsAddressInModule(GetModuleHandleW(nullptr), origAddr, origRva))
+            {
+                CharSwitch::Log::Info("Hooked sMain::Update (slot={}, origRva=0x{:X}). Ready.",
+                                      RE5::sMain::kVFuncUpdate, origRva);
+            }
+            else
+            {
+                CharSwitch::Log::Info("Hooked sMain::Update (slot={}, chained onto existing mod hook). Ready.",
+                                      RE5::sMain::kVFuncUpdate);
+            }
         }
         else
         {

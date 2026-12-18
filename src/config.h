@@ -10,7 +10,7 @@ namespace CharSwitch
         bool enabled = true;
         std::uint32_t switchKeyVk = 0x74;       // VK_F5
         std::uint32_t dumpKeyVk = 0x75;         // VK_F6
-        std::uint32_t gamepadSwitchMask = 0xC0; // XINPUT_GAMEPAD_LEFT_THUMB | RIGHT_THUMB
+        std::uint32_t gamepadSwitchMask = 0x80; // XINPUT_GAMEPAD_RIGHT_THUMB (R3)
         std::uint32_t cooldownMs = 350;
         bool allowDyingSwitch = true;
         bool enableLog = true;

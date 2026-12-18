@@ -67,6 +67,8 @@ namespace RE5
         inline constexpr std::uintptr_t sInfoManSingleton = 0xDB2158;
         inline constexpr std::uintptr_t sPlayerSingleton = 0xDB27DC;
         inline constexpr std::uintptr_t MtDTIRoot = 0xDAF714;
+        inline constexpr std::uintptr_t cPlItemCtrlIsOpen = 0x869BF0; // bool __thiscall cPlItemCtrl::IsOpen()
+        inline constexpr std::uintptr_t cPadSetPadNo = 0x86DCF0;      // void __thiscall cPad::SetPadNo(uint32_t padNo)
     }
 
     // MT Framework dynamic type info node (0x24 bytes).
@@ -215,12 +217,35 @@ namespace RE5
         std::uint32_t& MeleeActive() { return FieldAt<std::uint32_t>(this, 0x10EC); }
         std::uint8_t& WeaponMode() { return FieldAt<std::uint8_t>(this, 0x1AF8); }
         std::uint8_t& Handedness() { return FieldAt<std::uint8_t>(this, 0x1AF9); }
+        void* ItemCtrlRaw() { return FieldAt<void*>(this, 0x2654); }
         uPlayer*& Partner() { return FieldAt<uPlayer*>(this, 0x2A74); }
+        std::uint32_t StatusFlags2D7C() const { return FieldAt<std::uint32_t>(this, 0x2D7C); }
         std::uint8_t& PlayerIndex() { return FieldAt<std::uint8_t>(this, 0x2D9C); }
         // 0 = local human player, 1 = AI partner, 2 = online network partner
         std::uint32_t& AIControlled() { return FieldAt<std::uint32_t>(this, 0x2DA8); }
+        // Hardware pad index assigned to this player (0 = primary pad/M&K, 1/0xFF = secondary/AI).
+        std::uint8_t& PadNo() { return FieldAt<std::uint8_t>(this, 0x2DB1); }
 
-        bool IsDead() const { return FieldAt<std::int16_t>(this, 0x1364) <= 0; }
+        // Virtual check used by uIdWpSlot00::CanDraw (vtbl + 0x15C) to detect non-interactive/dying player states.
+        bool IsActionLockedVf87() const
+        {
+            using Fn = bool(__thiscall*)(const uPlayer*);
+            return vtbl && vtbl[0x15C / 4] ? reinterpret_cast<Fn>(vtbl[0x15C / 4])(this) : false;
+        }
+
+        bool IsInventoryOpen()
+        {
+            void* ctrl = ItemCtrlRaw();
+            if (!ctrl)
+            {
+                return false;
+            }
+            using Fn = bool(__thiscall*)(void*);
+            return reinterpret_cast<Fn>(ImageBase() + RVA::cPlItemCtrlIsOpen)(ctrl);
+        }
+
+        // In RE5, Dying bleedout holds Hp at 1 until actual death (0).
+        bool IsDyingOrDead() const { return FieldAt<std::int16_t>(this, 0x1364) <= 1; }
     };
 
     // sPlayer: global active player roster.
@@ -296,6 +321,8 @@ namespace RE5
         bool& PadStop() { return FieldAt<bool>(this, 0x624); }
         Vec3& StickVecL() { return FieldAt<Vec3>(this, 0x630); }
         Vec3& StickVecR() { return FieldAt<Vec3>(this, 0x640); }
+        void* EmbeddedPadRaw() { return reinterpret_cast<void*>(reinterpret_cast<std::uintptr_t>(this) + 0x708); }
+        std::uint32_t& EmbeddedPadNo() { return FieldAt<std::uint32_t>(this, 0x718); }
         MtObject*& NpcStage() { return FieldAt<MtObject*>(this, 0x950); }
         MtObject*& NpcThink() { return FieldAt<MtObject*>(this, 0x954); }
         MtObject*& Finder() { return FieldAt<MtObject*>(this, 0x958); }
@@ -384,6 +411,12 @@ namespace RE5
 
         cPad& GetPad(std::size_t playerIndex) { return FieldAt<cPad>(this, 0x50 + 0x2D0 * playerIndex); }
     };
+
+    inline void SetPadNo(void* padObj, std::uint32_t padNo)
+    {
+        using Fn = void(__thiscall*)(void*, std::uint32_t);
+        reinterpret_cast<Fn>(ImageBase() + RVA::cPadSetPadNo)(padObj, padNo);
+    }
 
     // sEventPlayer: cutscene / scripted event player.
     struct sEventPlayer : MtObject

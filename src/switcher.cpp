@@ -38,11 +38,11 @@ namespace CharSwitch::Switcher
         std::uint32_t g_switchCount = 0;
 
         bool g_inMatch = false;
+        bool g_didSwitchThisSession = false;
         std::int16_t g_originalKbPlayerNo = 0;
         std::uint32_t g_originalLocalMask = 0x1u;
         std::int32_t g_originalPlayerTypes[2] = {0, 1};
         std::int32_t g_originalPlayerPadNos[2] = {0, -1};
-        bool g_swappedGamepadPads = false;
         bool g_loggedViewportResync = false;
 
         bool IsGameWindowForeground()
@@ -92,12 +92,44 @@ namespace CharSwitch::Switcher
                 {
                     return false;
                 }
+
                 XInputState state{};
-                if (fn(0, &state) != ERROR_SUCCESS)
+                // Poll only the active connected slot per frame; when disconnected, throttle probes
+                // across XInput slots 0..3 to 1 Hz to avoid XInputGetState stalls on M&K-only setups.
+                if (m_connectedSlot >= 0)
                 {
-                    m_wasDown = false;
-                    return false;
+                    if (fn(static_cast<DWORD>(m_connectedSlot), &state) != ERROR_SUCCESS)
+                    {
+                        m_connectedSlot = -1;
+                        m_nextProbeTick = GetTickCount64() + 1000u;
+                        m_wasDown = false;
+                        return false;
+                    }
                 }
+                else
+                {
+                    const ULONGLONG now = GetTickCount64();
+                    if (now < m_nextProbeTick)
+                    {
+                        m_wasDown = false;
+                        return false;
+                    }
+                    m_nextProbeTick = now + 1000u;
+                    for (DWORD slot = 0; slot < 4u; ++slot)
+                    {
+                        if (fn(slot, &state) == ERROR_SUCCESS)
+                        {
+                            m_connectedSlot = static_cast<int>(slot);
+                            break;
+                        }
+                    }
+                    if (m_connectedSlot < 0)
+                    {
+                        m_wasDown = false;
+                        return false;
+                    }
+                }
+
                 const bool down = (state.gamepad.buttons & mask) == mask;
                 const bool pressed = down && !m_wasDown;
                 m_wasDown = down;
@@ -120,6 +152,8 @@ namespace CharSwitch::Switcher
                 return fn;
             }
 
+            int m_connectedSlot = -1;
+            ULONGLONG m_nextProbeTick = 0;
             bool m_wasDown = false;
         };
 
@@ -237,6 +271,8 @@ namespace CharSwitch::Switcher
             RE5::sBioCamera* bioCam = nullptr;
             RE5::uPlayer* curPlayer = nullptr;
             RE5::uPlayer* nextPlayer = nullptr;
+            RE5::uPlIntel* curIntel = nullptr;
+            RE5::uPlIntel* nextIntel = nullptr;
             RE5::uCameraBase* curCam = nullptr;
             RE5::uCameraBase* nextCam = nullptr;
             std::uint32_t curIndex = 0;
@@ -281,9 +317,9 @@ namespace CharSwitch::Switcher
                 return false;
             }
 
-            if (players->PlayerCount() < 2)
+            if (players->PlayerCount() < 2 || (gameSys->PlayerActiveMask() & 0x3u) != 0x3u)
             {
-                reason = "partner not spawned";
+                reason = "partner not active";
                 return false;
             }
 
@@ -312,8 +348,15 @@ namespace CharSwitch::Switcher
                 return false;
             }
 
+            // Block switching while the real-time 9-slot inventory is open.
+            if (curPl->IsInventoryOpen() || nextPl->IsInventoryOpen())
+            {
+                reason = "inventory open";
+                return false;
+            }
+
             // Never switch into a Dying or dead partner.
-            if (nextPl->IsDead())
+            if (nextPl->IsDyingOrDead())
             {
                 reason = "target partner is dying or dead";
                 return false;
@@ -321,7 +364,7 @@ namespace CharSwitch::Switcher
 
             // Allow switching away from a Dying character so the player can manually revive themselves.
             bool dyingRescue = false;
-            if (curPl->IsDead())
+            if (curPl->IsDyingOrDead())
             {
                 if (!g_cfg.allowDyingSwitch)
                 {
@@ -329,6 +372,16 @@ namespace CharSwitch::Switcher
                     return false;
                 }
                 dyingRescue = true;
+            }
+
+            // Verify both player controllers exist before writing any state (prevents half-done switches).
+            const auto intels = CollectPlayerIntels();
+            auto* curIntel = FindIntelForPlayer(intels, curPl);
+            auto* nextIntel = FindIntelForPlayer(intels, nextPl);
+            if (!curIntel || !nextIntel)
+            {
+                reason = "player controllers not ready";
+                return false;
             }
 
             // Block switching when a non-player camera (vehicle, turret, cutscene, scripted cam) owns Viewport 0.
@@ -356,6 +409,8 @@ namespace CharSwitch::Switcher
             out.bioCam = bioCam;
             out.curPlayer = curPl;
             out.nextPlayer = nextPl;
+            out.curIntel = curIntel;
+            out.nextIntel = nextIntel;
             out.curCam = curCam;
             out.nextCam = nextCam;
             out.curIndex = curIdx;
@@ -387,86 +442,71 @@ namespace CharSwitch::Switcher
             }
         }
 
-        void SwapGamepadRoutingIfConnected(RE5::sBioPad* pad)
+        void UpdateSessionLifecycle()
         {
-            if (!pad)
+            if (!g_cfg.enabled)
             {
                 return;
             }
-            auto& r0 = pad->GetRawPad(0);
-            auto& r1 = pad->GetRawPad(1);
-            // Only swap raw pad slots if a single gamepad is connected (avoid touching M&K-only sessions or 2-pad co-op).
-            const bool p0Connected = (r0.kind != 0);
-            const bool p1Connected = (r1.kind != 0);
-            if (p0Connected != p1Connected)
-            {
-                std::swap(r0.padNo, r1.padNo);
-                std::swap(r0.socketNo, r1.socketNo);
-                g_swappedGamepadPads = !g_swappedGamepadPads;
-            }
-        }
 
-        void UpdateSessionLifecycle()
-        {
             auto* players = RE5::sPlayer::Get();
             const std::uint32_t count = players ? players->PlayerCount() : 0;
 
             if (!g_inMatch && count >= 2)
             {
-                g_inMatch = true;
-                g_swappedGamepadPads = false;
-                g_loggedViewportResync = false;
-                if (auto* pad = RE5::sBioPad::Get())
+                auto* gameSys = RE5::cGameSys::Get();
+                auto* p0 = players->GetPlayer(0);
+                auto* p1 = players->GetPlayer(1);
+                if (!gameSys || !p0 || !p1)
                 {
-                    g_originalKbPlayerNo = pad->KeyboardPlayerNo();
+                    return;
                 }
-                if (auto* gameSys = RE5::cGameSys::Get())
+                // Snapshot baseline only for offline single-player sessions (never touch split-screen or online).
+                const auto mask = gameSys->LocalPlayerMask();
+                if ((mask == 0x1u || mask == 0x2u) && p0->AIControlled() != 2u && p1->AIControlled() != 2u)
                 {
-                    const auto mask = gameSys->LocalPlayerMask();
-                    if (mask == 0x1u || mask == 0x2u)
+                    g_inMatch = true;
+                    g_didSwitchThisSession = false;
+                    g_loggedViewportResync = false;
+                    if (auto* pad = RE5::sBioPad::Get())
                     {
-                        g_originalLocalMask = mask;
-                        g_originalPlayerTypes[0] = gameSys->PlayerTypes()[0];
-                        g_originalPlayerTypes[1] = gameSys->PlayerTypes()[1];
-                        g_originalPlayerPadNos[0] = gameSys->PlayerPadNos()[0];
-                        g_originalPlayerPadNos[1] = gameSys->PlayerPadNos()[1];
+                        g_originalKbPlayerNo = pad->KeyboardPlayerNo();
                     }
+                    g_originalLocalMask = mask;
+                    g_originalPlayerTypes[0] = gameSys->PlayerTypes()[0];
+                    g_originalPlayerTypes[1] = gameSys->PlayerTypes()[1];
+                    g_originalPlayerPadNos[0] = gameSys->PlayerPadNos()[0];
+                    g_originalPlayerPadNos[1] = gameSys->PlayerPadNos()[1];
                 }
             }
             else if (g_inMatch && count == 0)
             {
-                // Chapter ended, died/reloading checkpoint, or returned to title/item box:
-                // restore original host input routing and cGameSys ownership so respawns never desync.
-                if (auto* pad = RE5::sBioPad::Get())
+                // Only restore session ownership if this mod actually switched characters during the session.
+                if (g_didSwitchThisSession)
                 {
-                    if (pad->KeyboardPlayerNo() != g_originalKbPlayerNo)
+                    if (auto* pad = RE5::sBioPad::Get())
                     {
-                        pad->KeyboardPlayerNo() = g_originalKbPlayerNo;
-                        Log::Info("Session ended: restored KeyboardPlayerNo -> P[{}]", g_originalKbPlayerNo);
+                        if (pad->KeyboardPlayerNo() != g_originalKbPlayerNo)
+                        {
+                            pad->KeyboardPlayerNo() = g_originalKbPlayerNo;
+                            Log::Info("Session ended: restored KeyboardPlayerNo -> P[{}]", g_originalKbPlayerNo);
+                        }
                     }
-                    if (g_swappedGamepadPads)
+                    if (auto* gameSys = RE5::cGameSys::Get())
                     {
-                        auto& r0 = pad->GetRawPad(0);
-                        auto& r1 = pad->GetRawPad(1);
-                        std::swap(r0.padNo, r1.padNo);
-                        std::swap(r0.socketNo, r1.socketNo);
-                        g_swappedGamepadPads = false;
-                        Log::Info("Session ended: restored gamepad RawPad routing");
+                        if (gameSys->LocalPlayerMask() != g_originalLocalMask)
+                        {
+                            gameSys->LocalPlayerMask() = g_originalLocalMask;
+                            Log::Info("Session ended: restored LocalPlayerMask -> 0x{:X}", g_originalLocalMask);
+                        }
+                        gameSys->PlayerTypes()[0] = g_originalPlayerTypes[0];
+                        gameSys->PlayerTypes()[1] = g_originalPlayerTypes[1];
+                        gameSys->PlayerPadNos()[0] = g_originalPlayerPadNos[0];
+                        gameSys->PlayerPadNos()[1] = g_originalPlayerPadNos[1];
                     }
-                }
-                if (auto* gameSys = RE5::cGameSys::Get())
-                {
-                    if (gameSys->LocalPlayerMask() != g_originalLocalMask)
-                    {
-                        gameSys->LocalPlayerMask() = g_originalLocalMask;
-                        Log::Info("Session ended: restored LocalPlayerMask -> 0x{:X}", g_originalLocalMask);
-                    }
-                    gameSys->PlayerTypes()[0] = g_originalPlayerTypes[0];
-                    gameSys->PlayerTypes()[1] = g_originalPlayerTypes[1];
-                    gameSys->PlayerPadNos()[0] = g_originalPlayerPadNos[0];
-                    gameSys->PlayerPadNos()[1] = g_originalPlayerPadNos[1];
                 }
                 g_inMatch = false;
+                g_didSwitchThisSession = false;
                 g_loggedViewportResync = false;
             }
         }
@@ -475,7 +515,7 @@ namespace CharSwitch::Switcher
         // the player was controlling P[1]. Gently re-sync Viewport 0 ONLY when a player camera owns vp[0].
         void SyncViewportAfterEvents()
         {
-            if (!g_cfg.enabled || !g_inMatch)
+            if (!g_cfg.enabled || !g_inMatch || !g_didSwitchThisSession)
             {
                 return;
             }
@@ -499,6 +539,11 @@ namespace CharSwitch::Switcher
             auto* activePl = players->GetPlayer(activeIdx);
             auto* otherPl = players->GetPlayer(activeIdx ^ 1u);
             if (!activePl || !otherPl || activePl->AIControlled() == 2u || otherPl->AIControlled() == 2u)
+            {
+                return;
+            }
+            // Don't fight a partner-death or game-over focus camera.
+            if (activePl->IsDyingOrDead() || otherPl->IsDyingOrDead())
             {
                 return;
             }
@@ -571,6 +616,7 @@ namespace CharSwitch::Switcher
         {
             ++g_switchCount;
             g_lastSwitchTick = GetTickCount();
+            g_didSwitchThisSession = true;
             g_loggedViewportResync = false;
 
             if (g_cfg.verboseLog)
@@ -599,26 +645,23 @@ namespace CharSwitch::Switcher
                           ctx.nextIndex, SafeDtiName(ctx.nextPlayer), ctx.nextPlayer->Hp(), ctx.nextPlayer->HpMax());
             }
 
-            const auto intels = CollectPlayerIntels();
-            auto* curIntel = FindIntelForPlayer(intels, ctx.curPlayer);
-            auto* nextIntel = FindIntelForPlayer(intels, ctx.nextPlayer);
+            // 1. Flush both outgoing human inputs and incoming AI-held inputs so nothing sticks across the handoff.
+            FlushOutgoingInput(ctx.curIntel, ctx.curIndex);
+            FlushOutgoingInput(ctx.nextIntel, ctx.nextIndex);
 
-            // 1. Flush outgoing movement/aim/fire state so no held inputs linger on the AI handoff.
-            FlushOutgoingInput(curIntel, ctx.curIndex);
-
-            // 2. Flip authoritative player control and cGameSys ownership (used by Pause Menu, Inventory, and HUD).
+            // 2. Flip authoritative player control, pad assignment, and cGameSys ownership.
             ctx.curPlayer->AIControlled() = 1u;
             ctx.nextPlayer->AIControlled() = 0u;
+            std::swap(ctx.curPlayer->PadNo(), ctx.nextPlayer->PadNo());
             ctx.gameSys->LocalPlayerMask() = (1u << ctx.nextIndex);
             ctx.gameSys->PlayerTypes()[ctx.curIndex] = 1;
             ctx.gameSys->PlayerTypes()[ctx.nextIndex] = 0;
             std::swap(ctx.gameSys->PlayerPadNos()[ctx.curIndex], ctx.gameSys->PlayerPadNos()[ctx.nextIndex]);
 
-            // 3. Rebind keyboard, gamepad (if connected), and logical pad routing.
+            // 3. Rebind keyboard/mouse to the incoming player index (matches cPad + 0x30).
             if (auto* pad = RE5::sBioPad::Get())
             {
                 pad->KeyboardPlayerNo() = static_cast<std::int16_t>(ctx.nextIndex);
-                SwapGamepadRoutingIfConnected(pad);
             }
             if (auto* act = RE5::sActionButton::Get())
             {
@@ -631,17 +674,18 @@ namespace CharSwitch::Switcher
                 }
             }
 
-            // 4. Swap human/AI controller modes on uPlIntel.
-            if (curIntel && nextIntel)
-            {
-                std::swap(curIntel->Mode(), nextIntel->Mode());
-                std::swap(curIntel->ThinkMode(), nextIntel->ThinkMode());
-                std::swap(curIntel->ThinkEnableFlag(), nextIntel->ThinkEnableFlag());
-                std::swap(curIntel->PlMode(), nextIntel->PlMode());
-            }
+            // 4. Swap human/AI controller modes and rebind each uPlIntel's embedded cPad (+0x708)
+            // to the updated uPlayer::PadNo() so gamepad input moves immediately to the incoming player.
+            std::swap(ctx.curIntel->Mode(), ctx.nextIntel->Mode());
+            std::swap(ctx.curIntel->ThinkMode(), ctx.nextIntel->ThinkMode());
+            std::swap(ctx.curIntel->ThinkEnableFlag(), ctx.nextIntel->ThinkEnableFlag());
+            std::swap(ctx.curIntel->PlMode(), ctx.nextIntel->PlMode());
+            RE5::SetPadNo(ctx.curIntel->EmbeddedPadRaw(), ctx.curPlayer->PadNo());
+            RE5::SetPadNo(ctx.nextIntel->EmbeddedPadRaw(), ctx.nextPlayer->PadNo());
 
-            // 5. Assign Viewport 0 to the incoming player (switches both camera and all 5 player HUD units natively).
+            // 5. Assign Viewport 0 and camera pad control to the incoming player.
             ctx.nextCam->Aspect() = ctx.curCam->Aspect();
+            std::swap(ctx.curCam->ControlPad(), ctx.nextCam->ControlPad());
             ctx.bioCam->ViewportPlayer(0) = static_cast<std::int32_t>(ctx.nextIndex);
             ctx.bioCam->ViewportPlayer(1) = -1;
             ctx.bioCam->ViewportPlayer(2) = -1;
@@ -725,9 +769,11 @@ namespace CharSwitch::Switcher
                     continue;
                 }
                 const auto& pos = pl->Pos();
-                Log::Info("  P[{}] {:08X} ({}) ai={} hp={}/{} pos=({:.1f},{:.1f},{:.1f}) action={} meleeActive={}",
+                Log::Info("  P[{}] {:08X} ({}) ai={} padNo={} hp={}/{} vf87={} f2D7C=0x{:X} inv={} pos=({:.1f},{:.1f},{:.1f}) action={} meleeActive={}",
                           i, reinterpret_cast<std::uintptr_t>(pl), SafeDtiName(pl), pl->AIControlled(),
-                          pl->Hp(), pl->HpMax(), pos.x, pos.y, pos.z, pl->MeleeMove(), pl->MeleeActive());
+                          static_cast<unsigned>(pl->PadNo()),
+                          pl->Hp(), pl->HpMax(), pl->IsActionLockedVf87(), pl->StatusFlags2D7C(), pl->IsInventoryOpen(),
+                          pos.x, pos.y, pos.z, pl->MeleeMove(), pl->MeleeActive());
             }
         }
 
@@ -735,17 +781,26 @@ namespace CharSwitch::Switcher
         {
             const auto& r0 = pad->GetRawPad(0);
             const auto& r1 = pad->GetRawPad(1);
-            Log::Info("sBioPad: kbPlayerNo={} raw0(padNo={} kind={} sock={}) raw1(padNo={} kind={} sock={})",
-                      pad->KeyboardPlayerNo(),
-                      static_cast<int>(r0.padNo), r0.kind, r0.socketNo,
-                      static_cast<int>(r1.padNo), r1.kind, r1.socketNo);
+            Log::Info("sBioPad: xinput={} kbPlayerNo={} raw0(be={} rno={} padNo={} kind={} sock={}) raw1(be={} rno={} padNo={} kind={} sock={})",
+                      pad->XInput(), pad->KeyboardPlayerNo(),
+                      r0.beFlag, r0.rno, static_cast<int>(r0.padNo), r0.kind, r0.socketNo,
+                      r1.beFlag, r1.rno, static_cast<int>(r1.padNo), r1.kind, r1.socketNo);
+        }
+
+        if (auto* act = RE5::sActionButton::Get())
+        {
+            const auto& p0Pad = act->GetPad(0);
+            const auto& p1Pad = act->GetPad(1);
+            Log::Info("sActionButton: pad0(en={} on=0x{:X} stickL={:.2f}) pad1(en={} on=0x{:X} stickL={:.2f})",
+                      p0Pad.enable, p0Pad.on, p0Pad.stickPowL,
+                      p1Pad.enable, p1Pad.on, p1Pad.stickPowL);
         }
 
         for (auto* intel : CollectPlayerIntels())
         {
-            Log::Info("  uPlIntel {:08X}: owner={:08X} ({}) plMode={} padStop={}",
+            Log::Info("  uPlIntel {:08X}: owner={:08X} ({}) plMode={} padNo={} padStop={}",
                       reinterpret_cast<std::uintptr_t>(intel), reinterpret_cast<std::uintptr_t>(intel->Owner()),
-                      SafeDtiName(intel->Owner()), intel->PlMode(), intel->PadStop());
+                      SafeDtiName(intel->Owner()), intel->PlMode(), intel->EmbeddedPadNo(), intel->PadStop());
         }
 
         if (auto* bioCam = RE5::sBioCamera::Get())
@@ -774,9 +829,9 @@ namespace CharSwitch::Switcher
             DumpWorldState("MANUAL DUMP");
         }
 
-        const bool switchTriggered = switchWatcher.JustPressed(g_cfg.switchKeyVk) ||
-                                     padSwitchWatcher.JustPressed(g_cfg.gamepadSwitchMask);
-        if (switchTriggered)
+        const bool kbSwitch = switchWatcher.JustPressed(g_cfg.switchKeyVk);
+        const bool padSwitch = padSwitchWatcher.JustPressed(g_cfg.gamepadSwitchMask);
+        if (kbSwitch || padSwitch)
         {
             SwitchContext ctx{};
             std::string reason;

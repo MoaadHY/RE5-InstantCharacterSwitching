@@ -21,13 +21,13 @@ namespace CharSwitch::Log
         std::size_t g_bytesWritten = 0;
         bool g_limitReached = false;
 
-        bool IsPathChar(unsigned char ch)
+        bool IsPathBoundary(unsigned char ch)
         {
-            return ch > 0x20 && ch != '"' && ch != '\'' && ch != ')' && ch != ']' && ch != ',' && ch != ';';
+            return ch < 0x20 || ch == '"' || ch == '\'' || ch == ')' || ch == ']' || ch == ',' || ch == ';';
         }
 
-        // Defense-in-depth sanitizer: redacts Windows drive paths (e.g. X:\...) and UNC paths (\\host\share)
-        // so personal usernames or local directory structures can never leak into shareable bug-report logs.
+        // Defense-in-depth sanitizer: redacts Windows drive paths (e.g. X:\...) and UNC paths (\\host\share),
+        // including paths containing spaces, so personal usernames or local folders never leak into logs.
         std::string SanitizeForPrivacy(std::string_view input)
         {
             std::string out;
@@ -38,13 +38,13 @@ namespace CharSwitch::Log
             {
                 const unsigned char ch = static_cast<unsigned char>(input[i]);
 
-                // Match drive-letter paths like C:\... or C:/...
+                // Match drive-letter paths like X:\... or X:/...
                 if (i + 2 < input.size() && std::isalpha(ch) && input[i + 1] == ':' &&
                     (input[i + 2] == '\\' || input[i + 2] == '/'))
                 {
                     out += "<redacted-path>";
                     i += 3;
-                    while (i < input.size() && IsPathChar(static_cast<unsigned char>(input[i])))
+                    while (i < input.size() && !IsPathBoundary(static_cast<unsigned char>(input[i])))
                     {
                         ++i;
                     }
@@ -53,11 +53,11 @@ namespace CharSwitch::Log
 
                 // Match UNC paths like \\server\share...
                 if (i + 2 < input.size() && input[i] == '\\' && input[i + 1] == '\\' &&
-                    IsPathChar(static_cast<unsigned char>(input[i + 2])))
+                    !IsPathBoundary(static_cast<unsigned char>(input[i + 2])) && input[i + 2] != ' ')
                 {
                     out += "<redacted-path>";
                     i += 2;
-                    while (i < input.size() && IsPathChar(static_cast<unsigned char>(input[i])))
+                    while (i < input.size() && !IsPathBoundary(static_cast<unsigned char>(input[i])))
                     {
                         ++i;
                     }
@@ -114,7 +114,7 @@ namespace CharSwitch::Log
         if (g_file)
         {
             constexpr std::string_view kBanner =
-                "# RE5 Character Switch v1.0.0 - Diagnostic Log\n"
+                "# RE5 Character Switch v1.0.2 - Diagnostic Log\n"
                 "# Privacy: Contains no usernames, Steam IDs, IP addresses, wall-clock timezone, or local file paths.\n"
                 "# Safe to attach to bug reports. Press F6 in-game to capture a state snapshot.\n";
             WriteRawUnlocked(kBanner);
