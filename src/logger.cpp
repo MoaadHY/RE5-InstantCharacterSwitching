@@ -114,7 +114,7 @@ namespace CharSwitch::Log
         if (g_file)
         {
             constexpr std::string_view kBanner =
-                "# RE5 Character Switch v1.0.2 - Diagnostic Log\n"
+                "# RE5 Character Switch v1.0.3 - Diagnostic Log\n"
                 "# Privacy: Contains no usernames, Steam IDs, IP addresses, wall-clock timezone, or local file paths.\n"
                 "# Safe to attach to bug reports. Press F6 in-game to capture a state snapshot.\n";
             WriteRawUnlocked(kBanner);

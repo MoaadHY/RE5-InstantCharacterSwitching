@@ -201,7 +201,10 @@ namespace RE5
         std::int32_t* PlayerTypes() { return &FieldAt<std::int32_t>(this, 0x480); }
         // Per-player local pad index (0..3 for local human players, -1 for AI/remote).
         std::int32_t* PlayerPadNos() { return &FieldAt<std::int32_t>(this, 0x490); }
+        // Viewport index -> owning player index (-1 = unused). sBioCamera rebuilds its viewports whenever its own
+        // ViewportPlayer table differs from this one, so both must always be written together.
         std::int32_t* PlayerScreenSlots() { return &FieldAt<std::int32_t>(this, 0x55C); }
+        bool IsOnline() const { return FieldAt<bool>(this, 0x56C); }
         std::uint32_t& ReadyPlayerMask() { return FieldAt<std::uint32_t>(this, 0x57C); }
         std::int32_t& PrimaryPlayer() { return FieldAt<std::int32_t>(this, 0x5DC); }
         std::int32_t* PlayerStates() { return &FieldAt<std::int32_t>(this, 0x620); }
@@ -265,6 +268,8 @@ namespace RE5
     // sUnit: owns 32 move-line linked lists of cUnit instances.
     struct sUnit : MtObject
     {
+        static constexpr std::uint32_t kLineCount = 32;
+
         enum Line : std::uint32_t
         {
             kIntel = 5,   // uPlIntel, uEmIntel*
@@ -331,6 +336,8 @@ namespace RE5
     // uCameraBase / uCameraCtrl / uPLCamera on sUnit::kCamera.
     struct uCameraBase : cUnit
     {
+        float& FarPlane() { return FieldAt<float>(this, 0x18); }
+        float& NearPlane() { return FieldAt<float>(this, 0x1C); }
         float& Aspect() { return FieldAt<float>(this, 0x20); }
         float& Fov() { return FieldAt<float>(this, 0x24); }
         Vec3& CameraPos() { return FieldAt<Vec3>(this, 0x30); }
@@ -353,6 +360,7 @@ namespace RE5
         // Queried by sBioCamera::0x76A1E0 (GetViewportForPlayer) for camera and all player HUD units.
         std::int32_t& ViewportPlayer(std::size_t viewportIndex) { return FieldAt<std::int32_t>(this, 0x2F68 + 4 * viewportIndex); }
         bool& ChangeViewport() { return FieldAt<bool>(this, 0x2F94); }
+        // Developer override: 0 = off, 1..3 = force the screen to fixed players. Must stay 0.
         std::uint32_t& WatchCamera() { return FieldAt<std::uint32_t>(this, 0x2F98); }
         std::int32_t& CamStack() { return FieldAt<std::int32_t>(this, 0x2FAC); }
         bool& FullScreenSplitMode() { return FieldAt<bool>(this, 0x3084); }

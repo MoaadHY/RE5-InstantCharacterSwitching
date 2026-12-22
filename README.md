@@ -13,7 +13,7 @@ Switch between Chris and Sheva (or DLC partners) anytime mid-game in **Resident 
 - Automatically blocks switching during cutscenes, menus, and vehicle/turret cameras, and resets cleanly when you reload a checkpoint or finish a chapter.
 
 ## How to install
-1. Download `RE5CharacterSwitch-v1.0.2.zip` and extract it.
+1. Download `RE5CharacterSwitch-v1.0.3.zip` and extract it.
 2. Open your Resident Evil 5 game folder (the one with `re5dx9.exe`).
 3. If there is already a `version.dll` in that folder, back it up first.
 4. Copy **`version.dll`** and **`RE5CharSwitch.ini`** into your Resident Evil 5 folder next to `re5dx9.exe`.

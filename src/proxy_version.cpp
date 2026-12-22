@@ -328,7 +328,7 @@ namespace
 
         const std::uint32_t stamp = RE5::ImageTimeDateStamp();
         const bool buildMatches = (stamp == RE5::kExpectedTimeDateStamp);
-        CharSwitch::Log::Info("RE5 Character Switch v1.0.2 loaded. Game build TimeDateStamp=0x{:08X} ({})",
+        CharSwitch::Log::Info("RE5 Character Switch v1.0.3 loaded. Game build TimeDateStamp=0x{:08X} ({})",
                               stamp, buildMatches ? "supported Steam Gold v1.2.0" : "UNSUPPORTED");
         LogEnvironmentSummary(cfg.baseDir);
         if (!buildMatches)

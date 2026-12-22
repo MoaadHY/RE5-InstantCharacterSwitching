@@ -6,6 +6,7 @@
 #include <Windows.h>
 
 #include <algorithm>
+#include <cstdio>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -43,7 +44,52 @@ namespace CharSwitch::Switcher
         std::uint32_t g_originalLocalMask = 0x1u;
         std::int32_t g_originalPlayerTypes[2] = {0, 1};
         std::int32_t g_originalPlayerPadNos[2] = {0, -1};
+        std::int32_t g_originalScreenSlots[2] = {0, -1};
         bool g_loggedViewportResync = false;
+
+        // Counts, for a few seconds after each switch, how often the game moved Viewport 0 off the active player.
+        constexpr std::uint32_t kTraceFrames = 300;
+        struct ViewportTrace
+        {
+            std::uint32_t framesLeft = 0;
+            std::uint32_t moved = 0;
+        };
+        ViewportTrace g_trace{};
+
+        // Gives the whole screen to one player, in both the session's table and the camera system's copy of it.
+        void ClaimScreen(RE5::cGameSys* gameSys, RE5::sBioCamera* bioCam, std::uint32_t playerIndex)
+        {
+            for (std::size_t vp = 0; vp < 4; ++vp)
+            {
+                const std::int32_t owner = vp == 0 ? static_cast<std::int32_t>(playerIndex) : -1;
+                gameSys->PlayerScreenSlots()[vp] = owner;
+                bioCam->ViewportPlayer(vp) = owner;
+            }
+            bioCam->WatchCamera() = 0;
+        }
+
+        // Index of the player driven by the local human, or -1 when the session is not "one human + one AI".
+        // LocalPlayerMask 3 is normally split-screen; it is accepted only when one of the two players is an AI
+        // and no second viewport is in use (partner mods add an AI this way in The Mercenaries).
+        int ActiveHumanIndex(RE5::cGameSys* gameSys, RE5::sBioCamera* bioCam, RE5::uPlayer* p0, RE5::uPlayer* p1)
+        {
+            const std::uint32_t mask = gameSys->LocalPlayerMask();
+            if (mask == 0x1u || mask == 0x2u)
+            {
+                return mask == 0x1u ? 0 : 1;
+            }
+            if (mask != 0x3u || !bioCam || !p0 || !p1 || gameSys->IsOnline() || bioCam->ViewportPlayer(1) >= 0)
+            {
+                return -1;
+            }
+            const std::uint32_t ai0 = p0->AIControlled();
+            const std::uint32_t ai1 = p1->AIControlled();
+            if (ai0 == 0u && ai1 == 1u)
+            {
+                return 0;
+            }
+            return (ai0 == 1u && ai1 == 0u) ? 1 : -1;
+        }
 
         bool IsGameWindowForeground()
         {
@@ -323,15 +369,21 @@ namespace CharSwitch::Switcher
                 return false;
             }
 
-            // Offline single-player only: LocalPlayerMask must have exactly 1 bit set in bits 0..1.
-            const std::uint32_t mask = gameSys->LocalPlayerMask();
-            if (mask != 0x1u && mask != 0x2u)
+            // Offline single-player only: exactly one local human.
+            auto* p0 = players->GetPlayer(0);
+            auto* p1 = players->GetPlayer(1);
+            const int human = ActiveHumanIndex(gameSys, bioCam, p0, p1);
+            if (human < 0)
             {
-                reason = "not single-player (LocalPlayerMask=" + std::to_string(mask) + ")";
+                reason = "not single-player (mode=" + std::to_string(gameSys->GameMode()) +
+                         " LocalPlayerMask=" + std::to_string(gameSys->LocalPlayerMask()) +
+                         " ai=" + (p0 ? std::to_string(p0->AIControlled()) : "-") + "," +
+                         (p1 ? std::to_string(p1->AIControlled()) : "-") +
+                         " vp1=" + std::to_string(bioCam->ViewportPlayer(1)) + ")";
                 return false;
             }
 
-            const std::uint32_t curIdx = (mask == 0x1u) ? 0u : 1u;
+            const std::uint32_t curIdx = static_cast<std::uint32_t>(human);
             const std::uint32_t nextIdx = curIdx ^ 1u;
             auto* curPl = players->GetPlayer(curIdx);
             auto* nextPl = players->GetPlayer(nextIdx);
@@ -463,7 +515,7 @@ namespace CharSwitch::Switcher
                 }
                 // Snapshot baseline only for offline single-player sessions (never touch split-screen or online).
                 const auto mask = gameSys->LocalPlayerMask();
-                if ((mask == 0x1u || mask == 0x2u) && p0->AIControlled() != 2u && p1->AIControlled() != 2u)
+                if (ActiveHumanIndex(gameSys, RE5::sBioCamera::Get(), p0, p1) >= 0 && p0->AIControlled() != 2u && p1->AIControlled() != 2u)
                 {
                     g_inMatch = true;
                     g_didSwitchThisSession = false;
@@ -477,6 +529,8 @@ namespace CharSwitch::Switcher
                     g_originalPlayerTypes[1] = gameSys->PlayerTypes()[1];
                     g_originalPlayerPadNos[0] = gameSys->PlayerPadNos()[0];
                     g_originalPlayerPadNos[1] = gameSys->PlayerPadNos()[1];
+                    g_originalScreenSlots[0] = gameSys->PlayerScreenSlots()[0];
+                    g_originalScreenSlots[1] = gameSys->PlayerScreenSlots()[1];
                 }
             }
             else if (g_inMatch && count == 0)
@@ -503,6 +557,8 @@ namespace CharSwitch::Switcher
                         gameSys->PlayerTypes()[1] = g_originalPlayerTypes[1];
                         gameSys->PlayerPadNos()[0] = g_originalPlayerPadNos[0];
                         gameSys->PlayerPadNos()[1] = g_originalPlayerPadNos[1];
+                        gameSys->PlayerScreenSlots()[0] = g_originalScreenSlots[0];
+                        gameSys->PlayerScreenSlots()[1] = g_originalScreenSlots[1];
                     }
                 }
                 g_inMatch = false;
@@ -513,11 +569,12 @@ namespace CharSwitch::Switcher
 
         // After a cutscene or scripted event ends, RE5 may re-assign Viewport 0 back to P[0] even if
         // the player was controlling P[1]. Gently re-sync Viewport 0 ONLY when a player camera owns vp[0].
-        void SyncViewportAfterEvents()
+        // Returns true when the game had moved Viewport 0 off the active player.
+        bool SyncViewport()
         {
             if (!g_cfg.enabled || !g_inMatch || !g_didSwitchThisSession)
             {
-                return;
+                return false;
             }
             auto* main = RE5::sMain::Get();
             auto* gameSys = RE5::cGameSys::Get();
@@ -526,26 +583,26 @@ namespace CharSwitch::Switcher
             if (!main || main->MenuActive() || IsCutsceneOrEventActive(main) ||
                 !gameSys || !players || !bioCam || players->PlayerCount() < 2)
             {
-                return;
+                return false;
             }
 
-            const std::uint32_t mask = gameSys->LocalPlayerMask();
-            if (mask != 0x1u && mask != 0x2u)
+            const int human = ActiveHumanIndex(gameSys, bioCam, players->GetPlayer(0), players->GetPlayer(1));
+            if (human < 0)
             {
-                return;
+                return false;
             }
 
-            const std::uint32_t activeIdx = (mask == 0x1u) ? 0u : 1u;
+            const std::uint32_t activeIdx = static_cast<std::uint32_t>(human);
             auto* activePl = players->GetPlayer(activeIdx);
             auto* otherPl = players->GetPlayer(activeIdx ^ 1u);
             if (!activePl || !otherPl || activePl->AIControlled() == 2u || otherPl->AIControlled() == 2u)
             {
-                return;
+                return false;
             }
             // Don't fight a partner-death or game-over focus camera.
             if (activePl->IsDyingOrDead() || otherPl->IsDyingOrDead())
             {
-                return;
+                return false;
             }
 
             // Never force Viewport 0 onto an AI-controlled character (e.g., if checkpoint reload reset human to P[0]).
@@ -568,13 +625,13 @@ namespace CharSwitch::Switcher
                     }
                     Log::Info("Reconciled stale cGameSys ownership -> P[{}] (localMask=0x{:X})", realHuman, 1u << realHuman);
                 }
-                return;
+                return false;
             }
 
             const std::size_t stride = GetViewportStride();
             if (stride == 0)
             {
-                return;
+                return false;
             }
 
             RE5::uCameraBase* activeCam = nullptr;
@@ -582,17 +639,18 @@ namespace CharSwitch::Switcher
             FindPlayerCameras(activePl, otherPl, activeCam, otherCam);
             if (!activeCam || !otherCam)
             {
-                return;
+                return false;
             }
 
             auto*& vp0Cam = Viewport0Camera(bioCam);
             // Skip loading screens (vp0Cam == nullptr) and non-player cameras (cutscene/vehicle/turret).
             if (vp0Cam != activeCam && vp0Cam != otherCam)
             {
-                return;
+                return false;
             }
 
-            const bool ownerMismatch = (bioCam->ViewportPlayer(0) != static_cast<std::int32_t>(activeIdx));
+            const bool ownerMismatch = (bioCam->ViewportPlayer(0) != static_cast<std::int32_t>(activeIdx)) ||
+                                       (gameSys->PlayerScreenSlots()[0] != static_cast<std::int32_t>(activeIdx));
             const bool camMismatch = (vp0Cam != activeCam);
             if (ownerMismatch || camMismatch)
             {
@@ -603,12 +661,71 @@ namespace CharSwitch::Switcher
                               activeIdx, ownerMismatch, camMismatch);
                 }
                 activeCam->Aspect() = otherCam->Aspect();
-                bioCam->ViewportPlayer(0) = static_cast<std::int32_t>(activeIdx);
-                bioCam->ViewportPlayer(1) = -1;
-                bioCam->ViewportPlayer(2) = -1;
-                bioCam->ViewportPlayer(3) = -1;
-                bioCam->WatchCamera() = activeIdx;
+                ClaimScreen(gameSys, bioCam, activeIdx);
                 vp0Cam = activeCam;
+            }
+            return ownerMismatch || camMismatch;
+        }
+
+        void FinishTraceFrame()
+        {
+            if (g_trace.framesLeft == 0 || --g_trace.framesLeft != 0)
+            {
+                return;
+            }
+            Log::Info("Viewport trace after switch #{}: frames={} moved by game={}",
+                      g_switchCount, kTraceFrames, g_trace.moved);
+            if (g_trace.moved > 5)
+            {
+                Log::Warn("The game keeps moving the camera back; please report this log.");
+            }
+        }
+
+        // Screen filters (depth of field, motion blur, ...) and both player cameras, for camera bug reports.
+        void DumpCamerasAndFilters(RE5::uPlayer* p0, RE5::uPlayer* p1)
+        {
+            RE5::uCameraBase* cams[2]{};
+            FindPlayerCameras(p0, p1, cams[0], cams[1]);
+            for (int i = 0; i < 2; ++i)
+            {
+                if (auto* cam = cams[i])
+                {
+                    const auto& pos = cam->CameraPos();
+                    const auto& target = cam->TargetPos();
+                    Log::Info("  cam[{}] {:08X} ({}) pad={} fov={:.2f} aspect={:.3f} near={:.1f} far={:.1f} pos=({:.1f},{:.1f},{:.1f}) target=({:.1f},{:.1f},{:.1f})",
+                              i, reinterpret_cast<std::uintptr_t>(cam), SafeDtiName(cam), cam->ControlPad(), cam->Fov(),
+                              cam->Aspect(), cam->NearPlane(), cam->FarPlane(), pos.x, pos.y, pos.z, target.x, target.y, target.z);
+                }
+            }
+
+            static const RE5::MtDTI* filterDti = RE5::MtDTI::Find("uFilter");
+            auto* units = RE5::sUnit::Get();
+            if (!units || !filterDti)
+            {
+                return;
+            }
+            int logged = 0;
+            for (std::uint32_t line = 0; line < RE5::sUnit::kLineCount; ++line)
+            {
+                units->ForEach(static_cast<RE5::sUnit::Line>(line),
+                               [&](RE5::cUnit* unit)
+                               {
+                                   if (unit->IsKindOf(filterDti))
+                                   {
+                                       // Words 0x18..0x64: pass, priority and the first parameters of every filter class.
+                                       std::string words;
+                                       const std::uint32_t size = unit->GetDTI()->Size();
+                                       for (std::uint32_t off = 0x18; off < 0x68 && off + 4 <= size; off += 4)
+                                       {
+                                           char buf[12];
+                                           std::snprintf(buf, sizeof(buf), " %X", RE5::FieldAt<std::uint32_t>(unit, off));
+                                           words += buf;
+                                       }
+                                       Log::Info("  filter line={} {} flags=0x{:X} [18..]{}", line, SafeDtiName(unit), unit->unk04, words);
+                                       ++logged;
+                                   }
+                                   return logged < 40;
+                               });
             }
         }
 
@@ -618,6 +735,7 @@ namespace CharSwitch::Switcher
             g_lastSwitchTick = GetTickCount();
             g_didSwitchThisSession = true;
             g_loggedViewportResync = false;
+            g_trace = { kTraceFrames };
 
             if (g_cfg.verboseLog)
             {
@@ -653,7 +771,10 @@ namespace CharSwitch::Switcher
             ctx.curPlayer->AIControlled() = 1u;
             ctx.nextPlayer->AIControlled() = 0u;
             std::swap(ctx.curPlayer->PadNo(), ctx.nextPlayer->PadNo());
-            ctx.gameSys->LocalPlayerMask() = (1u << ctx.nextIndex);
+            if (ctx.gameSys->LocalPlayerMask() != 0x3u)
+            {
+                ctx.gameSys->LocalPlayerMask() = (1u << ctx.nextIndex);
+            }
             ctx.gameSys->PlayerTypes()[ctx.curIndex] = 1;
             ctx.gameSys->PlayerTypes()[ctx.nextIndex] = 0;
             std::swap(ctx.gameSys->PlayerPadNos()[ctx.curIndex], ctx.gameSys->PlayerPadNos()[ctx.nextIndex]);
@@ -686,11 +807,7 @@ namespace CharSwitch::Switcher
             // 5. Assign Viewport 0 and camera pad control to the incoming player.
             ctx.nextCam->Aspect() = ctx.curCam->Aspect();
             std::swap(ctx.curCam->ControlPad(), ctx.nextCam->ControlPad());
-            ctx.bioCam->ViewportPlayer(0) = static_cast<std::int32_t>(ctx.nextIndex);
-            ctx.bioCam->ViewportPlayer(1) = -1;
-            ctx.bioCam->ViewportPlayer(2) = -1;
-            ctx.bioCam->ViewportPlayer(3) = -1;
-            ctx.bioCam->WatchCamera() = ctx.nextIndex;
+            ClaimScreen(ctx.gameSys, ctx.bioCam, ctx.nextIndex);
             if (GetViewportStride() > 0)
             {
                 Viewport0Camera(ctx.bioCam) = ctx.nextCam;
@@ -740,12 +857,12 @@ namespace CharSwitch::Switcher
 
         if (auto* gameSys = RE5::cGameSys::Get())
         {
-            Log::Info("cGameSys: mode={} activeMask=0x{:X} localMask=0x{:X} types=[{},{}] pads=[{},{}] slots=[{},{}] readyMask=0x{:X} primary={}",
+            Log::Info("cGameSys: mode={} activeMask=0x{:X} localMask=0x{:X} types=[{},{}] pads=[{},{}] slots=[{},{}] online={} readyMask=0x{:X} primary={}",
                       gameSys->GameMode(), gameSys->PlayerActiveMask(), gameSys->LocalPlayerMask(),
                       gameSys->PlayerTypes()[0], gameSys->PlayerTypes()[1],
                       gameSys->PlayerPadNos()[0], gameSys->PlayerPadNos()[1],
                       gameSys->PlayerScreenSlots()[0], gameSys->PlayerScreenSlots()[1],
-                      gameSys->ReadyPlayerMask(), gameSys->PrimaryPlayer());
+                      gameSys->IsOnline(), gameSys->ReadyPlayerMask(), gameSys->PrimaryPlayer());
         }
 
         if (auto* snd = RE5::sSoundN::Get())
@@ -812,7 +929,23 @@ namespace CharSwitch::Switcher
                       bioCam->WatchCamera(), reinterpret_cast<std::uintptr_t>(vp0Cam), SafeDtiName(vp0Cam));
         }
 
+        DumpCamerasAndFilters(p0, p1);
+
         Log::Info("=================================================");
+    }
+
+    void RequestSwitch()
+    {
+        SwitchContext ctx{};
+        std::string reason;
+        if (CanSwitchNow(ctx, reason))
+        {
+            PerformSwitch(ctx);
+        }
+        else
+        {
+            Log::Info("Switch blocked: {}", reason);
+        }
     }
 
     void OnFrame()
@@ -822,7 +955,11 @@ namespace CharSwitch::Switcher
         static GamepadComboWatcher padSwitchWatcher;
 
         UpdateSessionLifecycle();
-        SyncViewportAfterEvents();
+        if (SyncViewport() && g_trace.framesLeft != 0)
+        {
+            ++g_trace.moved;
+        }
+        FinishTraceFrame();
 
         if (dumpWatcher.JustPressed(g_cfg.dumpKeyVk))
         {
@@ -833,16 +970,7 @@ namespace CharSwitch::Switcher
         const bool padSwitch = padSwitchWatcher.JustPressed(g_cfg.gamepadSwitchMask);
         if (kbSwitch || padSwitch)
         {
-            SwitchContext ctx{};
-            std::string reason;
-            if (CanSwitchNow(ctx, reason))
-            {
-                PerformSwitch(ctx);
-            }
-            else
-            {
-                Log::Info("Switch blocked: {}", reason);
-            }
+            RequestSwitch();
         }
     }
 }
